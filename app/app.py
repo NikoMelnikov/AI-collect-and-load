@@ -19,6 +19,7 @@ TAVILY_API_KEY = os.getenv('TAVILY_API_KEY')
 OAUTH_TOKEN = os.getenv('OAUTH_TOKEN')
 ORG_ID = os.getenv('ORG_ID')
 TRACKER_BASE_URL = os.getenv('TRACKER_BASE_URL')
+SECRET_KEY = os.getenv('SECRET_KEY')
 
 headers = {
     "Authorization": f"OAuth {OAUTH_TOKEN}",
@@ -27,7 +28,7 @@ headers = {
 }
 
 app = Flask(__name__)
-app.secret_key = "your-secret-key-change-this"
+app.secret_key = SECRET_KEY
 
 # Хранилище сессий
 sessions = {}
@@ -137,10 +138,11 @@ def create_graph():
 
 
 def get_session_graph(session_id):
+    """Получить или создать сессию с графом и историей"""
     if session_id not in sessions:
         sessions[session_id] = {
             "graph": create_graph(),
-            "messages": []
+            "history": []  # Храним историю сообщений в формате LangChain
         }
     return sessions[session_id]
 
@@ -156,25 +158,82 @@ def chat():
     message = data.get("message", "")
     session_id = data.get("session_id", "default")
     
+    # Получаем сессию
     session_data = get_session_graph(session_id)
-    session_data["messages"].append({"role": "user", "content": message})
+    graph = session_data["graph"]
+    history = session_data["history"]
+    
+    # Добавляем новое сообщение пользователя в историю
+    user_message = HumanMessage(content=message)
+    history.append(user_message)
     
     try:
-        output = session_data["graph"].invoke({
-            "messages": [HumanMessage(content=message)]
+        # Передаем ВСЮ историю в граф, а не только текущее сообщение
+        output = graph.invoke({
+            "messages": history
         })
         
-        last_message = output["messages"][-1]
-        response = last_message.content if hasattr(last_message, 'content') else str(last_message)
+        # Получаем последнее сообщение из ответа
+        new_messages = output["messages"]
         
-        session_data["messages"].append({"role": "assistant", "content": response})
+        # Находим все новые сообщения (которые еще не в истории)
+        # Простой подход: берем последнее сообщение
+        if new_messages:
+            last_message = new_messages[-1]
+            
+            # Проверяем, не дублируем ли мы сообщение
+            # Если последнее сообщение в истории - это то же самое, не добавляем
+            if not history or history[-1] != last_message:
+                # Добавляем ответ ассистента в историю
+                history.append(last_message)
+            
+            # Формируем ответ для пользователя
+            if hasattr(last_message, 'content') and last_message.content:
+                response_text = last_message.content
+            elif hasattr(last_message, 'tool_calls') and last_message.tool_calls:
+                # Если это сообщение с вызовом инструментов
+                response_text = "Выполняю запрос..."
+            else:
+                response_text = str(last_message)
+        else:
+            response_text = "Не удалось получить ответ"
         
         return jsonify({
-            "response": response,
+            "response": response_text,
             "session_id": session_id
         })
     except Exception as e:
+        # В случае ошибки удаляем последнее сообщение из истории
+        if history and history[-1] == user_message:
+            history.pop()
         return jsonify({"error": str(e)}), 500
+    
+
+@app.route("/api/history", methods=["GET"])
+def get_history():
+    """Получить историю диалога для отладки"""
+    session_id = request.args.get("session_id", "default")
+    session_data = get_session_graph(session_id)
+    history = session_data["history"]
+    
+    # Преобразуем сообщения в читаемый формат
+    history_list = []
+    for msg in history:
+        if isinstance(msg, HumanMessage):
+            role = "user"
+        elif isinstance(msg, AIMessage):
+            role = "assistant"
+        else:
+            role = "system"
+        history_list.append({
+            "role": role,
+            "content": msg.content if hasattr(msg, 'content') else str(msg)
+        })
+    
+    return jsonify({
+        "history": history_list,
+        "count": len(history_list)
+    })
 
 
 @app.route("/api/reset", methods=["POST"])
